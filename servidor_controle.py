@@ -1,13 +1,15 @@
-import sqlite3
+import hmac
+import os
 import secrets
+import sqlite3
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, render_template_string
 
 app = Flask(__name__)
-DB_PATH = "controle_amigos.db"
+DB_PATH = os.environ.get("DB_PATH", "controle_amigos.db")
 
-# Troque esta senha antes de colocar online!
-ADMIN_SENHA = "qazWSXedc"
+# Senha do administrador (pode sobrescrever via variável de ambiente ADMIN_SENHA)
+ADMIN_SENHA = (os.environ.get("ADMIN_SENHA") or "qazWSXedc").strip()
 ONLINE_TIMEOUT_SEGUNDOS = 45
 
 
@@ -43,6 +45,10 @@ def init_db():
             )
 
 
+# Garante que o banco e a tabela existem mesmo rodando via Gunicorn
+init_db()
+
+
 def agora_iso():
     return datetime.now(timezone.utc).isoformat()
 
@@ -73,8 +79,14 @@ def formatar_hora_local(iso_str):
 
 
 def admin_autorizado(req):
-    senha = req.headers.get("X-Admin-Key") or req.args.get("admin_key") or (req.form.get("admin_key") if req.form else None)
-    return senha == ADMIN_SENHA
+    senha = (
+        req.headers.get("X-Admin-Key")
+        or req.args.get("admin_key")
+        or (req.form.get("admin_key") if req.form else None)
+    )
+    if not senha:
+        return False
+    return hmac.compare_digest(senha.strip(), ADMIN_SENHA)
 
 
 # ==========================================
@@ -98,7 +110,6 @@ def api_auth():
         if not row["ativo"]:
             return jsonify({"ok": False, "motivo": "Acesso desativado pelo administrador."}), 403
 
-        # Vincula ao primeiro HWID que usar a chave (opcional: remova se quiser permitir trocar de PC livre)
         hwid_salvo = row["hwid"]
         if hwid_salvo and hwid and hwid_salvo != hwid:
             return jsonify({"ok": False, "motivo": "Chave já vinculada a outro PC."}), 403
@@ -220,14 +231,18 @@ const keyInput = document.getElementById("adminKey");
 keyInput.value = localStorage.getItem("arua_admin_key") || "";
 
 function headers() {
-  localStorage.setItem("arua_admin_key", keyInput.value);
-  return { "Content-Type": "application/json", "X-Admin-Key": keyInput.value };
+  localStorage.setItem("arua_admin_key", keyInput.value.trim());
+  return { "Content-Type": "application/json", "X-Admin-Key": keyInput.value.trim() };
 }
 
 async function carregar() {
   const res = await fetch("/api/admin/licencas", { headers: headers() });
-  if (!res.ok) {
+  if (res.status === 401) {
     alert("Senha de admin inválida.");
+    return;
+  }
+  if (!res.ok) {
+    alert("Erro no servidor ao carregar licenças (HTTP " + res.status + ").");
     return;
   }
   const items = await res.json();
