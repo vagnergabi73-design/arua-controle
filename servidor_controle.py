@@ -7,7 +7,7 @@ app = Flask(__name__)
 DB_PATH = "controle_amigos.db"
 
 # Troque esta senha antes de colocar online!
-ADMIN_SENHA = qazWSXedc
+ADMIN_SENHA = "qazWSXedc"
 ONLINE_TIMEOUT_SEGUNDOS = 45
 
 
