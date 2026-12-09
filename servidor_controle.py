@@ -1,52 +1,54 @@
 import hmac
 import os
 import secrets
-import sqlite3
 from datetime import datetime, timezone
 from flask import Flask, request, jsonify, render_template_string
+import psycopg
+from psycopg.rows import dict_row
 
 app = Flask(__name__)
-DB_PATH = os.environ.get("DB_PATH", "controle_amigos.db")
 
-# Senha do administrador (pode sobrescrever via variável de ambiente ADMIN_SENHA)
+DATABASE_URL = (os.environ.get("DATABASE_URL") or "").strip()
+if not DATABASE_URL:
+    raise RuntimeError("Define a variável de ambiente DATABASE_URL para persistir as licenças.")
+
 ADMIN_SENHA = (os.environ.get("ADMIN_SENHA") or "qazWSXedc").strip()
 ONLINE_TIMEOUT_SEGUNDOS = 45
 DOWNLOAD_URL = "https://github.com/user-attachments/files/36071457/VG.Script.zip"
 
 
 def get_db():
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    return psycopg.connect(DATABASE_URL, row_factory=dict_row)
 
 
 def init_db():
     with get_db() as conn:
-        conn.execute("""
-            CREATE TABLE IF NOT EXISTS licencas (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                amigo TEXT NOT NULL,
-                chave TEXT UNIQUE NOT NULL,
-                ativo INTEGER NOT NULL DEFAULT 1,
-                hwid TEXT,
-                pc_nome TEXT,
-                ultimo_ping TEXT,
-                criado_em TEXT NOT NULL
-            )
-        """)
-        # Cria uma chave inicial de teste se a tabela estiver vazia
-        cur = conn.execute("SELECT COUNT(*) AS total FROM licencas").fetchone()
-        if cur["total"] == 0:
-            conn.execute(
-                """
-                INSERT INTO licencas (amigo, chave, ativo, criado_em)
-                VALUES (?, ?, 1, ?)
-                """,
-                ("Amigo Teste", "ARUA-TESTE-1234", datetime.now(timezone.utc).isoformat()),
-            )
+        with conn.cursor() as cur:
+            cur.execute("""
+                CREATE TABLE IF NOT EXISTS licencas (
+                    id SERIAL PRIMARY KEY,
+                    amigo TEXT NOT NULL,
+                    chave TEXT UNIQUE NOT NULL,
+                    ativo INTEGER NOT NULL DEFAULT 1,
+                    hwid TEXT,
+                    pc_nome TEXT,
+                    ultimo_ping TEXT,
+                    criado_em TEXT NOT NULL
+                )
+            """)
+            cur.execute("SELECT COUNT(*) AS total FROM licencas")
+            total = cur.fetchone()["total"]
+            if total == 0:
+                cur.execute(
+                    """
+                    INSERT INTO licencas (amigo, chave, ativo, criado_em)
+                    VALUES (%s, %s, 1, %s)
+                    """,
+                    ("Amigo Teste", "ARUA-TESTE-1234", datetime.now(timezone.utc).isoformat()),
+                )
+        conn.commit()
 
 
-# Garante que o banco e a tabela existem mesmo rodando via Gunicorn
 init_db()
 
 
@@ -90,9 +92,6 @@ def admin_autorizado(req):
     return hmac.compare_digest(senha.strip(), ADMIN_SENHA)
 
 
-# ==========================================
-# API DO CLIENTE PYTHON (ARUA MULTITOOL)
-# ==========================================
 @app.post("/api/auth")
 def api_auth():
     data = request.get_json(silent=True) or {}
@@ -104,27 +103,30 @@ def api_auth():
         return jsonify({"ok": False, "motivo": "Informe uma chave de acesso."}), 400
 
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM licencas WHERE chave = ?", (chave,)).fetchone()
-        if not row:
-            return jsonify({"ok": False, "motivo": "Chave inválida."}), 403
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM licencas WHERE chave = %s", (chave,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"ok": False, "motivo": "Chave inválida."}), 403
 
-        if not row["ativo"]:
-            return jsonify({"ok": False, "motivo": "Acesso desativado pelo administrador."}), 403
+            if not row["ativo"]:
+                return jsonify({"ok": False, "motivo": "Acesso desativado pelo administrador."}), 403
 
-        hwid_salvo = row["hwid"]
-        if hwid_salvo and hwid and hwid_salvo != hwid:
-            return jsonify({"ok": False, "motivo": "Chave já vinculada a outro PC."}), 403
+            hwid_salvo = row["hwid"]
+            if hwid_salvo and hwid and hwid_salvo != hwid:
+                return jsonify({"ok": False, "motivo": "Chave já vinculada a outro PC."}), 403
 
-        novo_hwid = hwid_salvo or hwid
-        ping = agora_iso()
-        conn.execute(
-            """
-            UPDATE licencas
-            SET hwid = ?, pc_nome = COALESCE(NULLIF(?, ''), pc_nome), ultimo_ping = ?
-            WHERE id = ?
-            """,
-            (novo_hwid, pc_nome, ping, row["id"]),
-        )
+            novo_hwid = hwid_salvo or hwid
+            ping = agora_iso()
+            cur.execute(
+                """
+                UPDATE licencas
+                SET hwid = %s, pc_nome = COALESCE(NULLIF(%s, ''), pc_nome), ultimo_ping = %s
+                WHERE id = %s
+                """,
+                (novo_hwid, pc_nome, ping, row["id"]),
+            )
+        conn.commit()
 
     return jsonify({"ok": True, "amigo": row["amigo"], "intervalo_heartbeat": 20})
 
@@ -140,31 +142,31 @@ def api_heartbeat():
         return jsonify({"ativo": False, "motivo": "Chave ausente."}), 401
 
     with get_db() as conn:
-        row = conn.execute("SELECT * FROM licencas WHERE chave = ?", (chave,)).fetchone()
-        if not row:
-            return jsonify({"ativo": False, "motivo": "Chave revogada."}), 403
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM licencas WHERE chave = %s", (chave,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"ativo": False, "motivo": "Chave revogada."}), 403
 
-        if row["hwid"] and hwid and row["hwid"] != hwid:
-            return jsonify({"ativo": False, "motivo": "PC não autorizado."}), 403
+            if row["hwid"] and hwid and row["hwid"] != hwid:
+                return jsonify({"ativo": False, "motivo": "PC não autorizado."}), 403
 
-        if not row["ativo"]:
-            return jsonify({"ativo": False, "motivo": "Seu acesso foi desativado."}), 200
+            if not row["ativo"]:
+                return jsonify({"ativo": False, "motivo": "Seu acesso foi desativado."}), 200
 
-        conn.execute(
-            """
-            UPDATE licencas
-            SET ultimo_ping = ?, pc_nome = COALESCE(NULLIF(?, ''), pc_nome)
-            WHERE id = ?
-            """,
-            (agora_iso(), pc_nome, row["id"]),
-        )
+            cur.execute(
+                """
+                UPDATE licencas
+                SET ultimo_ping = %s, pc_nome = COALESCE(NULLIF(%s, ''), pc_nome)
+                WHERE id = %s
+                """,
+                (agora_iso(), pc_nome, row["id"]),
+            )
+        conn.commit()
 
     return jsonify({"ativo": True})
 
 
-# ==========================================
-# PAINEL WEB (SITE DE CONTROLE)
-# ==========================================
 HTML_PAINEL = """
 <!doctype html>
 <html lang="pt-br">
@@ -327,7 +329,9 @@ def admin_listar():
     if not admin_autorizado(request):
         return jsonify({"erro": "Não autorizado"}), 401
     with get_db() as conn:
-        rows = conn.execute("SELECT * FROM licencas ORDER BY id DESC").fetchall()
+        with conn.cursor() as cur:
+            cur.execute("SELECT * FROM licencas ORDER BY id DESC")
+            rows = cur.fetchall()
     resultado = []
     for r in rows:
         d = dict(r)
@@ -351,11 +355,14 @@ def admin_criar():
 
     with get_db() as conn:
         try:
-            conn.execute(
-                "INSERT INTO licencas (amigo, chave, ativo, criado_em) VALUES (?, ?, 1, ?)",
-                (amigo, chave, agora_iso()),
-            )
-        except sqlite3.IntegrityError:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "INSERT INTO licencas (amigo, chave, ativo, criado_em) VALUES (%s, %s, 1, %s)",
+                    (amigo, chave, agora_iso()),
+                )
+            conn.commit()
+        except psycopg.IntegrityError:
+            conn.rollback()
             return jsonify({"erro": "Essa chave já existe."}), 400
 
     return jsonify({"ok": True, "chave": chave}), 201
@@ -366,11 +373,14 @@ def admin_toggle(lic_id):
     if not admin_autorizado(request):
         return jsonify({"erro": "Não autorizado"}), 401
     with get_db() as conn:
-        row = conn.execute("SELECT ativo FROM licencas WHERE id = ?", (lic_id,)).fetchone()
-        if not row:
-            return jsonify({"erro": "Não encontrada"}), 404
-        novo_status = 0 if row["ativo"] else 1
-        conn.execute("UPDATE licencas SET ativo = ? WHERE id = ?", (novo_status, lic_id))
+        with conn.cursor() as cur:
+            cur.execute("SELECT ativo FROM licencas WHERE id = %s", (lic_id,))
+            row = cur.fetchone()
+            if not row:
+                return jsonify({"erro": "Não encontrada"}), 404
+            novo_status = 0 if row["ativo"] else 1
+            cur.execute("UPDATE licencas SET ativo = %s WHERE id = %s", (novo_status, lic_id))
+        conn.commit()
     return jsonify({"ok": True, "ativo": bool(novo_status)})
 
 
@@ -379,7 +389,9 @@ def admin_reset_hwid(lic_id):
     if not admin_autorizado(request):
         return jsonify({"erro": "Não autorizado"}), 401
     with get_db() as conn:
-        conn.execute("UPDATE licencas SET hwid = NULL WHERE id = ?", (lic_id,))
+        with conn.cursor() as cur:
+            cur.execute("UPDATE licencas SET hwid = NULL WHERE id = %s", (lic_id,))
+        conn.commit()
     return jsonify({"ok": True})
 
 
@@ -388,7 +400,9 @@ def admin_excluir(lic_id):
     if not admin_autorizado(request):
         return jsonify({"erro": "Não autorizado"}), 401
     with get_db() as conn:
-        conn.execute("DELETE FROM licencas WHERE id = ?", (lic_id,))
+        with conn.cursor() as cur:
+            cur.execute("DELETE FROM licencas WHERE id = %s", (lic_id,))
+        conn.commit()
     return jsonify({"ok": True})
 
 
