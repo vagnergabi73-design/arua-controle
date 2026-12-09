@@ -11,6 +11,7 @@ DB_PATH = os.environ.get("DB_PATH", "controle_amigos.db")
 # Senha do administrador (pode sobrescrever via variável de ambiente ADMIN_SENHA)
 ADMIN_SENHA = (os.environ.get("ADMIN_SENHA") or "qazWSXedc").strip()
 ONLINE_TIMEOUT_SEGUNDOS = 45
+DOWNLOAD_URL = "https://github.com/user-attachments/files/36071457/VG.Script.zip"
 
 
 def get_db():
@@ -199,6 +200,9 @@ HTML_PAINEL = """
   <div class="row-form">
     <input id="adminKey" type="password" placeholder="Senha do Admin" value="">
     <button onclick="carregar()">Entrar / Atualizar</button>
+    <a href="{{ download_url }}" target="_blank" rel="noopener" style="text-decoration:none;">
+      <button type="button" class="btn-on">Baixar VG.Script.zip</button>
+    </a>
   </div>
 
   <hr style="border-color:#2d3548; margin: 18px 0;">
@@ -315,7 +319,7 @@ setInterval(() => { if (keyInput.value) carregar(); }, 10000);
 
 @app.get("/")
 def painel():
-    return render_template_string(HTML_PAINEL)
+    return render_template_string(HTML_PAINEL, download_url=DOWNLOAD_URL)
 
 
 @app.get("/api/admin/licencas")
